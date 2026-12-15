@@ -40,17 +40,18 @@ export default function DashboardPage() {
 
   const loadDashboard = useCallback(
     async (force = false) => {
-      if (force) {
+      const cached = !force ? getCachedData<DashboardResponse>(CACHE_KEY) : null;
+      if (cached) {
+        setData(cached);
+        setLoading(false);
+        // Stale-while-revalidate: refresh quietly in background if older than 15s
+        const freshCheck = getCachedData<DashboardResponse>(CACHE_KEY, 15_000);
+        if (freshCheck) return;
+      } else if (force) {
         invalidateCachePrefix("dashboard");
-      } else {
-        const cached = getCachedData<DashboardResponse>(CACHE_KEY);
-        if (cached) {
-          setData(cached);
-          setLoading(false);
-          return;
-        }
+        setLoading(true);
       }
-      setLoading(true);
+
       try {
         const res = await fetch("/api/dashboard", { cache: "no-store" });
         if (res.status === 401) {
@@ -59,13 +60,16 @@ export default function DashboardPage() {
         }
         const json = await res.json();
         if (!res.ok) {
-          showToast(json.error || "Gagal memuat dashboard.", "error");
+          if (!cached) showToast(json.error || "Gagal memuat dashboard.", "error");
           return;
         }
         setCachedData(CACHE_KEY, json);
+        if (json?.user) {
+          setCachedData("auth:me", json.user);
+        }
         setData(json);
       } catch {
-        showToast("Gagal terhubung ke server.", "error");
+        if (!cached) showToast("Gagal terhubung ke server.", "error");
       } finally {
         setLoading(false);
       }
@@ -157,47 +161,21 @@ export default function DashboardPage() {
             badgeType: "green" as const,
           },
           {
-            title: "Kelas Saya",
+            title: "Jadwal Saya",
             href: "/classes",
-            icon: <IconBookMenu />,
+            icon: <IconCalendarMenu />,
             badge: "NEW",
             badgeType: "green" as const,
           },
           {
-            title: "Aktivitas",
+            title: "Rekap Absen Saya",
             href: "/rekap",
-            icon: <IconClipboardMenu />,
+            icon: <IconFolderMenu />,
             badge:
               recentActivities.length > 0
                 ? String(recentActivities.length)
                 : undefined,
             badgeType: "red" as const,
-          },
-          {
-            title: "Data Pribadi",
-            href: "/profile",
-            icon: <IconUserCardMenu />,
-          },
-          {
-            title: "Jadwal Mapel",
-            href: "/classes",
-            icon: <IconCalendarMenu />,
-          },
-          {
-            title: "Rekap Absen",
-            href: "/rekap",
-            icon: <IconFolderMenu />,
-          },
-          {
-            title: "Riwayat",
-            href: "/rekap",
-            icon: <IconClipboardMenu />,
-          },
-          {
-            title: "Lainnya",
-            href: "#more",
-            isMore: true,
-            icon: <IconMoreMenu />,
           },
         ]
       : user.role === "guru"
@@ -211,14 +189,14 @@ export default function DashboardPage() {
             badgeType: "green" as const,
           },
           {
-            title: "Kelas Ajar",
+            title: "Jadwal Saya",
             href: "/classes",
-            icon: <IconBookMenu />,
+            icon: <IconCalendarMenu />,
             badge: "NEW",
             badgeType: "green" as const,
           },
           {
-            title: "Rekap Kelas",
+            title: "Rekap Kelas Saya",
             href: "/rekap",
             icon: <IconFolderMenu />,
             badge:
@@ -226,35 +204,6 @@ export default function DashboardPage() {
                 ? String(recentActivities.length)
                 : undefined,
             badgeType: "red" as const,
-          },
-          {
-            title: "Data Pribadi",
-            href: "/profile",
-            icon: <IconUserCardMenu />,
-          },
-          {
-            title: "Proyektor",
-            href: summary.activeSessionId
-              ? `/qr-session?sessionId=${summary.activeSessionId}&projector=1`
-              : "/qr-session?projector=1",
-            icon: <IconQrMenu />,
-          },
-          {
-            title: "Jadwal",
-            href: "/classes",
-            icon: <IconCalendarMenu />,
-          },
-          {
-            title: "Export CSV",
-            href: "/api/attendance/rekap?format=csv",
-            isExternalDownload: true,
-            icon: <IconUploadCsvMenu />,
-          },
-          {
-            title: "Lainnya",
-            href: "#more",
-            isMore: true,
-            icon: <IconMoreMenu />,
           },
         ]
       : [
@@ -325,9 +274,9 @@ export default function DashboardPage() {
 
           {/* Header Top Row */}
           <div className="relative z-10 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
+            <Link href="/profile" className="flex items-center gap-3 min-w-0 group">
               <div
-                className="w-12 h-12 rounded-full border-2 border-white/60 flex items-center justify-center text-white font-extrabold text-base shadow-soft shrink-0"
+                className="w-12 h-12 rounded-full border-2 border-white/60 flex items-center justify-center text-white font-extrabold text-base shadow-soft shrink-0 group-hover:scale-105 transition-transform"
                 style={{ backgroundColor: user.avatarcolor || "#132644" }}
               >
                 {initials}
@@ -340,7 +289,7 @@ export default function DashboardPage() {
                   {roleSubtitle}
                 </p>
               </div>
-            </div>
+            </Link>
 
             <div className="flex items-center gap-2.5 shrink-0">
               {/* ON / OFF Toggle Pill matching reference screenshot */}
@@ -485,7 +434,11 @@ export default function DashboardPage() {
             </button>
           </div>
 
-          <div className="grid grid-cols-4 gap-2.5 sm:gap-3.5">
+          <div
+            className={`grid gap-2.5 sm:gap-3.5 ${
+              menuItems.length === 3 ? "grid-cols-3" : "grid-cols-4"
+            }`}
+          >
             {menuItems.map((item) => {
               const cardInner = (
                 <div

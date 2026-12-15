@@ -19,77 +19,40 @@ export async function GET() {
 
     const pool = getPool();
 
-    // 1. Fetch class subjects scoped by user role
-    let csQuery = `
+    // 1. Single consolidated query for classSubjects + attendance count (no N+1 loop!)
+    const csParams: unknown[] = [];
+    let attendedExpr = `(SELECT COUNT(DISTINCT a.sessionid)::int FROM attendances a JOIN sessions s ON s.id = a.sessionid WHERE s.classsubjectid = cs.id)`;
+    let csWhere = "";
+
+    if (user.role === "murid") {
+      csParams.push(user.id);
+      attendedExpr = `(SELECT COUNT(*)::int FROM attendances a JOIN sessions s ON s.id = a.sessionid WHERE s.classsubjectid = cs.id AND a.studentid = $1 AND a.status IN ('hadir', 'terlambat'))`;
+      if (user.classid) {
+        csParams.push(user.classid);
+        csWhere = `WHERE cs.classid = $2`;
+      }
+    } else if (user.role === "guru") {
+      csParams.push(user.id);
+      csWhere = `WHERE cs.teacherid = $1`;
+    }
+
+    const csQuery = `
       SELECT cs.id, cs.classid, c.classname, c.grade,
              cs.subjectid, sub.subjectname,
              cs.teacherid, t.fullname AS teachername,
              COALESCE(cs.scheduleinfo, '') AS scheduleinfo,
              (SELECT COUNT(*)::int FROM sessions s WHERE s.classsubjectid = cs.id) AS sessioncount,
-             (SELECT s.id FROM sessions s WHERE s.classsubjectid = cs.id AND s.status = 'active' ORDER BY s.startedat DESC LIMIT 1) AS activesessionid
+             (SELECT s.id FROM sessions s WHERE s.classsubjectid = cs.id AND s.status = 'active' ORDER BY s.startedat DESC LIMIT 1) AS activesessionid,
+             ${attendedExpr} AS attendedcount
       FROM classsubjects cs
       JOIN classes c ON c.id = cs.classid
       JOIN subjects sub ON sub.id = cs.subjectid
       JOIN users t ON t.id = cs.teacherid
+      ${csWhere}
+      ORDER BY c.classname ASC, sub.subjectname ASC
     `;
-    const csParams: unknown[] = [];
 
-    if (user.role === "guru") {
-      csParams.push(user.id);
-      csQuery += ` WHERE cs.teacherid = $1`;
-    } else if (user.role === "murid" && user.classid) {
-      csParams.push(user.classid);
-      csQuery += ` WHERE cs.classid = $1`;
-    }
-    csQuery += ` ORDER BY c.classname ASC, sub.subjectname ASC`;
-
-    const csRes = await pool.query<{
-      id: number;
-      classid: number;
-      classname: string;
-      grade: string;
-      subjectid: number;
-      subjectname: string;
-      teacherid: number;
-      teachername: string;
-      scheduleinfo: string;
-      sessioncount: number;
-      activesessionid: number | null;
-    }>(csQuery, csParams);
-
-    const classSubjects: ClassSubjectItem[] = [];
-    for (const row of csRes.rows) {
-      let attended = 0;
-      if (user.role === "murid") {
-        const attRes = await pool.query<{ cnt: number }>(
-          `SELECT COUNT(*)::int AS cnt
-           FROM attendances a
-           JOIN sessions s ON s.id = a.sessionid
-           WHERE s.classsubjectid = $1 AND a.studentid = $2 AND a.status IN ('hadir', 'terlambat')`,
-          [row.id, user.id]
-        );
-        attended = attRes.rows[0]?.cnt ?? 0;
-      } else {
-        const attRes = await pool.query<{ cnt: number }>(
-          `SELECT COUNT(DISTINCT a.sessionid)::int AS cnt
-           FROM attendances a
-           JOIN sessions s ON s.id = a.sessionid
-           WHERE s.classsubjectid = $1`,
-          [row.id]
-        );
-        attended = attRes.rows[0]?.cnt ?? 0;
-      }
-      const total = row.sessioncount;
-      const pct = total > 0 ? Math.min(100, Math.round((attended / total) * 100)) : 0;
-      classSubjects.push({
-        ...row,
-        attendedcount: attended,
-        percentage: pct,
-        hasactivesession: row.activesessionid !== null,
-      });
-    }
-
-    // 2. Fetch recent attendance activities
+    // 2. Recent activities query
     let actQuery = `
       SELECT a.id, a.attendancecode, a.status, a.scannedat,
              sub.subjectname, c.classname, t.fullname AS teachername,
@@ -112,31 +75,100 @@ export async function GET() {
     }
     actQuery += ` ORDER BY a.scannedat DESC LIMIT 8`;
 
-    const actRes = await pool.query<ActivityItem>(actQuery, actParams);
+    // 3. Role-specific summary query run in parallel with csQuery & actQuery
+    const summaryPromise =
+      user.role === "murid"
+        ? pool.query<{ totalsess: number; attendedtotal: number }>(
+            `SELECT
+               (SELECT COUNT(*)::int FROM sessions s JOIN classsubjects cs ON cs.id = s.classsubjectid WHERE cs.classid = $1) AS totalsess,
+               (SELECT COUNT(*)::int FROM attendances a WHERE a.studentid = $2 AND a.status IN ('hadir', 'terlambat')) AS attendedtotal`,
+            [user.classid ?? 0, user.id]
+          )
+        : user.role === "guru"
+        ? pool.query<{
+            sesstoday: number;
+            totalsess: number;
+            activesessid: number | null;
+            activesubject: string | null;
+            activeclass: string | null;
+            presentcnt: number;
+          }>(
+            `SELECT
+               (SELECT COUNT(*)::int FROM sessions WHERE teacherid = $1 AND (startedat AT TIME ZONE 'Asia/Jakarta')::date = (NOW() AT TIME ZONE 'Asia/Jakarta')::date) AS sesstoday,
+               (SELECT COUNT(*)::int FROM sessions WHERE teacherid = $1) AS totalsess,
+               s.id AS activesessid,
+               sub.subjectname AS activesubject,
+               c.classname AS activeclass,
+               COALESCE((SELECT COUNT(*)::int FROM attendances a WHERE a.sessionid = s.id), 0) AS presentcnt
+             FROM (SELECT 1) dummy
+             LEFT JOIN LATERAL (
+               SELECT s.id, s.classsubjectid
+               FROM sessions s
+               WHERE s.teacherid = $1 AND s.status = 'active'
+               ORDER BY s.startedat DESC
+               LIMIT 1
+             ) s ON true
+             LEFT JOIN classsubjects cs ON cs.id = s.classsubjectid
+             LEFT JOIN classes c ON c.id = cs.classid
+             LEFT JOIN subjects sub ON sub.id = cs.subjectid`,
+            [user.id]
+          )
+        : pool.query<{
+            students: number;
+            teachers: number;
+            classes: number;
+            activesessions: number;
+            todaypresent: number;
+          }>(`
+            SELECT
+              (SELECT COUNT(*)::int FROM users WHERE role = 'murid' AND isactive = true) AS students,
+              (SELECT COUNT(*)::int FROM users WHERE role = 'guru' AND isactive = true) AS teachers,
+              (SELECT COUNT(*)::int FROM classes) AS classes,
+              (SELECT COUNT(*)::int FROM sessions WHERE status = 'active') AS activesessions,
+              (SELECT COUNT(DISTINCT a.studentid)::int FROM attendances a
+               WHERE (a.scannedat AT TIME ZONE 'Asia/Jakarta')::date = (NOW() AT TIME ZONE 'Asia/Jakarta')::date
+                 AND a.status IN ('hadir', 'terlambat')) AS todaypresent
+          `);
 
-    // 3. Summary metrics + notifications per role
-    let summary: DashboardResponse["summary"];
-    const notifications: NotificationItem[] = [];
-    let stats: DashboardResponse["stats"] | undefined;
+    const [csRes, actRes, sumRes] = await Promise.all([
+      pool.query<{
+        id: number;
+        classid: number;
+        classname: string;
+        grade: string;
+        subjectid: number;
+        subjectname: string;
+        teacherid: number;
+        teachername: string;
+        scheduleinfo: string;
+        sessioncount: number;
+        activesessionid: number | null;
+        attendedcount: number;
+      }>(csQuery, csParams),
+      pool.query<ActivityItem>(actQuery, actParams),
+      summaryPromise,
+    ]);
+
+    const classSubjects: ClassSubjectItem[] = csRes.rows.map((row) => {
+      const total = row.sessioncount;
+      const pct =
+        total > 0 ? Math.min(100, Math.round((row.attendedcount / total) * 100)) : 0;
+      return {
+        ...row,
+        percentage: pct,
+        hasactivesession: row.activesessionid !== null,
+      };
+    });
 
     const activeRow = classSubjects.find((c) => c.hasactivesession);
+    const notifications: NotificationItem[] = [];
+    let summary: DashboardResponse["summary"];
+    let stats: DashboardResponse["stats"] | undefined;
 
     if (user.role === "murid") {
-      const totalSessionsRes = await pool.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt
-         FROM sessions s
-         JOIN classsubjects cs ON cs.id = s.classsubjectid
-         WHERE cs.classid = $1`,
-        [user.classid ?? 0]
-      );
-      const attendedRes = await pool.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt
-         FROM attendances a
-         WHERE a.studentid = $1 AND a.status IN ('hadir', 'terlambat')`,
-        [user.id]
-      );
-      const totalSessions = totalSessionsRes.rows[0]?.cnt ?? 0;
-      const attendedTotal = attendedRes.rows[0]?.cnt ?? 0;
+      const row = (sumRes.rows[0] as { totalsess: number; attendedtotal: number } | undefined);
+      const totalSessions = row?.totalsess ?? 0;
+      const attendedTotal = row?.attendedtotal ?? 0;
       const pct =
         totalSessions > 0
           ? Math.min(100, Math.round((attendedTotal / totalSessions) * 100))
@@ -178,64 +210,49 @@ export async function GET() {
         });
       }
     } else if (user.role === "guru") {
-      const sessTodayRes = await pool.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt
-         FROM sessions
-         WHERE teacherid = $1
-           AND (startedat AT TIME ZONE 'Asia/Jakarta')::date = (NOW() AT TIME ZONE 'Asia/Jakarta')::date`,
-        [user.id]
-      );
-      const totalSessRes = await pool.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM sessions WHERE teacherid = $1`,
-        [user.id]
-      );
-      const activeSessRes = await pool.query<{
-        id: number;
-        subjectname: string;
-        classname: string;
-        presentcnt: number;
-      }>(
-        `SELECT s.id, sub.subjectname, c.classname,
-                (SELECT COUNT(*)::int FROM attendances a WHERE a.sessionid = s.id) AS presentcnt
-         FROM sessions s
-         JOIN classsubjects cs ON cs.id = s.classsubjectid
-         JOIN classes c ON c.id = cs.classid
-         JOIN subjects sub ON sub.id = cs.subjectid
-         WHERE s.teacherid = $1 AND s.status = 'active'
-         ORDER BY s.startedat DESC
-         LIMIT 1`,
-        [user.id]
-      );
-      const activeSess = activeSessRes.rows[0] ?? null;
+      const row = sumRes.rows[0] as
+        | {
+            sesstoday: number;
+            totalsess: number;
+            activesessid: number | null;
+            activesubject: string | null;
+            activeclass: string | null;
+            presentcnt: number;
+          }
+        | undefined;
+      const hasActive = Boolean(row?.activesessid);
       const totalAssigned = classSubjects.length;
-      const sessToday = sessTodayRes.rows[0]?.cnt ?? 0;
-      const totalSess = totalSessRes.rows[0]?.cnt ?? 0;
+      const sessToday = row?.sesstoday ?? 0;
+      const totalSess = row?.totalsess ?? 0;
 
-      let pct = totalAssigned > 0 ? Math.min(100, Math.round((sessToday / totalAssigned) * 100)) : 0;
-      if (activeSess) pct = 100;
+      let pct =
+        totalAssigned > 0
+          ? Math.min(100, Math.round((sessToday / totalAssigned) * 100))
+          : 0;
+      if (hasActive) pct = 100;
 
       summary = {
         percentage: pct,
-        primaryCount: activeSess ? activeSess.presentcnt : sessToday,
+        primaryCount: hasActive ? row?.presentcnt ?? 0 : sessToday,
         totalCount: totalSess,
-        label: activeSess ? "Sesi QR Sedang Aktif" : "Aktivitas Mengajar Hari Ini",
-        highlightText: activeSess
-          ? `${activeSess.presentcnt} Murid Sudah Scan`
+        label: hasActive ? "Sesi QR Sedang Aktif" : "Aktivitas Mengajar Hari Ini",
+        highlightText: hasActive
+          ? `${row?.presentcnt ?? 0} Murid Sudah Scan`
           : `${sessToday} Sesi Dibuka Hari Ini`,
-        subText: activeSess
-          ? `${activeSess.classname} • ${activeSess.subjectname}`
+        subText: hasActive
+          ? `${row?.activeclass} • ${row?.activesubject}`
           : `Total ${totalSess} Pertemuan Tersimpan`,
-        activeSessionId: activeSess?.id ?? null,
-        activeSessionLabel: activeSess
-          ? `${activeSess.classname} - ${activeSess.subjectname}`
+        activeSessionId: row?.activesessid ?? null,
+        activeSessionLabel: hasActive
+          ? `${row?.activeclass} - ${row?.activesubject}`
           : null,
       };
 
-      if (activeSess) {
+      if (hasActive && row?.activesessid) {
         notifications.push({
-          id: `teacher-active-${activeSess.id}`,
+          id: `teacher-active-${row.activesessid}`,
           title: "Sesi QR Aktif",
-          message: `${activeSess.classname} • ${activeSess.subjectname} (${activeSess.presentcnt} hadir)`,
+          message: `${row.activeclass} • ${row.activesubject} (${row.presentcnt} hadir)`,
           time: "Live",
           type: "info",
         });
@@ -254,24 +271,15 @@ export async function GET() {
         });
       }
     } else {
-      // Admin dashboard metrics
-      const countsRes = await pool.query<{
-        students: number;
-        teachers: number;
-        classes: number;
-        activesessions: number;
-        todaypresent: number;
-      }>(`
-        SELECT
-          (SELECT COUNT(*)::int FROM users WHERE role = 'murid' AND isactive = true) AS students,
-          (SELECT COUNT(*)::int FROM users WHERE role = 'guru' AND isactive = true) AS teachers,
-          (SELECT COUNT(*)::int FROM classes) AS classes,
-          (SELECT COUNT(*)::int FROM sessions WHERE status = 'active') AS activesessions,
-          (SELECT COUNT(DISTINCT a.studentid)::int FROM attendances a
-           WHERE (a.scannedat AT TIME ZONE 'Asia/Jakarta')::date = (NOW() AT TIME ZONE 'Asia/Jakarta')::date
-             AND a.status IN ('hadir', 'terlambat')) AS todaypresent
-      `);
-      const c = countsRes.rows[0];
+      const c = sumRes.rows[0] as
+        | {
+            students: number;
+            teachers: number;
+            classes: number;
+            activesessions: number;
+            todaypresent: number;
+          }
+        | undefined;
       const totalStudents = c?.students ?? 0;
       const todayPresent = c?.todaypresent ?? 0;
       const pct =

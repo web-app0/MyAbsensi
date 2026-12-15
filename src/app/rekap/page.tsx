@@ -36,7 +36,9 @@ export default function RekapPage() {
   const router = useRouter();
   const { showToast } = useToast();
 
-  const [user, setUser] = useState<SessionUser | null>(null);
+  const [user, setUser] = useState<SessionUser | null>(() =>
+    getCachedData<SessionUser>("auth:me", 300_000)
+  );
   const [data, setData] = useState<RekapResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -67,19 +69,21 @@ export default function RekapPage() {
 
       setLoading(true);
       try {
-        if (!user) {
-          const meRes = await fetch("/api/auth/me", { cache: "no-store" });
+        const [meRes, res] = await Promise.all([
+          !user ? fetch("/api/auth/me", { cache: "no-store" }) : Promise.resolve(null),
+          fetch(`/api/attendance/rekap?${qs}`, { cache: "no-store" }),
+        ]);
+
+        if (meRes) {
           if (meRes.status === 401) {
             router.replace("/login");
             return;
           }
           const meJson = await meRes.json();
+          setCachedData("auth:me", meJson.user);
           setUser(meJson.user);
         }
 
-        const res = await fetch(`/api/attendance/rekap?${qs}`, {
-          cache: "no-store",
-        });
         if (res.status === 401) {
           router.replace("/login");
           return;

@@ -7,7 +7,7 @@ import QRCode from "qrcode";
 import type { AttendanceStatus, SessionUser } from "@/types";
 import { AppShell } from "@/components/AppShell";
 import { IconQrScan } from "@/components/Icons";
-import { invalidateCachePrefix } from "@/lib/client-cache";
+import { getCachedData, invalidateCachePrefix, setCachedData } from "@/lib/client-cache";
 import { useToast } from "@/components/ToastContext";
 
 interface ClassSubjectOption {
@@ -77,8 +77,12 @@ function QrSessionContent() {
   const initialCsParam = Number(searchParams.get("classSubjectId") || 0);
   const initialProjector = searchParams.get("projector") === "1";
 
-  const [user, setUser] = useState<SessionUser | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [user, setUser] = useState<SessionUser | null>(() =>
+    getCachedData<SessionUser>("auth:me", 300_000)
+  );
+  const [loading, setLoading] = useState<boolean>(
+    () => !getCachedData<SessionUser>("auth:me", 300_000)
+  );
   const [csOptions, setCsOptions] = useState<ClassSubjectOption[]>([]);
   const [sessionsList, setSessionsList] = useState<SessionSummaryRow[]>([]);
 
@@ -100,19 +104,35 @@ function QrSessionContent() {
 
   const loadOverview = useCallback(async () => {
     try {
-      const meRes = await fetch("/api/auth/me", { cache: "no-store" });
-      if (meRes.status === 401) {
-        router.replace("/login");
-        return;
-      }
-      const meJson = await meRes.json();
-      setUser(meJson.user);
-      if (meJson.user?.role === "murid") {
+      const cachedUser = getCachedData<SessionUser>("auth:me", 300_000);
+      if (cachedUser?.role === "murid") {
+        setUser(cachedUser);
         setLoading(false);
         return;
       }
 
-      const sessRes = await fetch("/api/sessions", { cache: "no-store" });
+      const [meRes, sessRes] = await Promise.all([
+        cachedUser ? Promise.resolve(null) : fetch("/api/auth/me", { cache: "no-store" }),
+        fetch("/api/sessions", { cache: "no-store" }),
+      ]);
+
+      if (meRes) {
+        if (meRes.status === 401) {
+          router.replace("/login");
+          return;
+        }
+        const meJson = await meRes.json();
+        setCachedData("auth:me", meJson.user);
+        setUser(meJson.user);
+        if (meJson.user?.role === "murid") {
+          setLoading(false);
+          return;
+        }
+      } else if (sessRes.status === 401) {
+        router.replace("/login");
+        return;
+      }
+
       const sessJson = await sessRes.json();
       if (sessRes.ok) {
         setCsOptions(sessJson.classSubjects || []);
@@ -168,15 +188,17 @@ function QrSessionContent() {
     }
   }, []);
 
-  // Poll live session every 1.5s while active so QR swaps instantaneously after student scan!
+  // Poll live session every 2.2s while tab is visible so QR swaps cleanly after student scan
   useEffect(() => {
     if (!activeSessionId) return;
     prevAttendeeCountRef.current = 0;
     fetchLiveSession(activeSessionId);
 
     const pollTimer = setInterval(() => {
-      fetchLiveSession(activeSessionId);
-    }, 1500);
+      if (document.visibilityState === "visible") {
+        fetchLiveSession(activeSessionId);
+      }
+    }, 2200);
 
     return () => clearInterval(pollTimer);
   }, [activeSessionId, fetchLiveSession]);

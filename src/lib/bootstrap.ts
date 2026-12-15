@@ -1,8 +1,9 @@
-import { withTransaction } from "./db";
+import { getPool, withTransaction } from "./db";
 import { hashPassword } from "./auth";
 import { generateSequentialCode } from "./codegen";
 
 let initPromise: Promise<void> | null = null;
+let alreadyVerified = false;
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS appsettings (
@@ -285,8 +286,24 @@ async function runBootstrap(): Promise<void> {
 }
 
 export async function ensureDatabaseReady(): Promise<void> {
+  if (alreadyVerified) return;
+
   if (!initPromise) {
-    initPromise = runBootstrap().catch((err) => {
+    initPromise = (async () => {
+      try {
+        const pool = getPool();
+        // Fast single HTTP check: if users table exists and has >=1 row, skip all DDL
+        const quick = await pool.query<{ ok: number }>(`SELECT 1 AS ok FROM users LIMIT 1`);
+        if ((quick.rowCount ?? 0) > 0) {
+          alreadyVerified = true;
+          return;
+        }
+      } catch {
+        // Table doesn't exist yet — fall through to full idempotent bootstrap
+      }
+      await runBootstrap();
+      alreadyVerified = true;
+    })().catch((err) => {
       initPromise = null;
       throw err;
     });

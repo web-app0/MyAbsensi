@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { SessionUser } from "@/types";
 import { AppShell } from "@/components/AppShell";
-import { invalidateCachePrefix } from "@/lib/client-cache";
+import { getCachedData, invalidateCachePrefix, setCachedData } from "@/lib/client-cache";
 import { useToast } from "@/components/ToastContext";
 
 const AVATAR_COLORS = [
@@ -21,18 +21,28 @@ export default function ProfilePage() {
   const router = useRouter();
   const { showToast } = useToast();
 
-  const [user, setUser] = useState<SessionUser | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [user, setUser] = useState<SessionUser | null>(() =>
+    getCachedData<SessionUser>("auth:me", 300_000)
+  );
+  const [loading, setLoading] = useState<boolean>(
+    () => !getCachedData<SessionUser>("auth:me", 300_000)
+  );
   const [saving, setSaving] = useState(false);
 
-  const [fullname, setFullname] = useState("");
-  const [phone, setPhone] = useState("");
-  const [email, setEmail] = useState("");
-  const [avatarcolor, setAvatarcolor] = useState("#2D7BE5");
+  const [fullname, setFullname] = useState(() => user?.fullname || "");
+  const [phone, setPhone] = useState(() => user?.phone || "");
+  const [email, setEmail] = useState(() => user?.email || "");
+  const [avatarcolor, setAvatarcolor] = useState(
+    () => user?.avatarcolor || "#2D7BE5"
+  );
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
 
   useEffect(() => {
+    if (getCachedData<SessionUser>("auth:me", 300_000)) {
+      setLoading(false);
+      return;
+    }
     (async () => {
       try {
         const res = await fetch("/api/auth/me", { cache: "no-store" });
@@ -42,6 +52,7 @@ export default function ProfilePage() {
         }
         const json = await res.json();
         const u: SessionUser = json.user;
+        setCachedData("auth:me", u);
         setUser(u);
         setFullname(u.fullname);
         setPhone(u.phone || "");
@@ -77,6 +88,7 @@ export default function ProfilePage() {
         return;
       }
       setUser(json.user);
+      setCachedData("auth:me", json.user);
       setCurrentPassword("");
       setNewPassword("");
       invalidateCachePrefix("dashboard");

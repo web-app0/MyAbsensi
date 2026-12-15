@@ -4,7 +4,8 @@ import { getPool } from "./db";
 import type { SessionUser, UserRole } from "@/types";
 
 export const SESSION_COOKIE_NAME = "myabsensi_session";
-const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 hari
+export const REMEMBER_TTL_SECONDS = 60 * 60 * 24 * 90; // 90 hari tersimpan di perangkat
+export const SHORT_TTL_SECONDS = 60 * 60 * 24 * 1; // 1 hari jika tidak dicentang
 
 let cachedDbSecret: string | null = null;
 
@@ -61,12 +62,16 @@ function base64UrlDecode(input: string): string {
   return Buffer.from(input, "base64url").toString("utf8");
 }
 
-export async function createSessionToken(userId: number, role: UserRole): Promise<string> {
+export async function createSessionToken(
+  userId: number,
+  role: UserRole,
+  ttlSeconds: number = REMEMBER_TTL_SECONDS
+): Promise<string> {
   const secret = await getAuthSecret();
   const payload: TokenPayload = {
     uid: userId,
     role,
-    exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
   };
   const encodedPayload = base64UrlEncode(JSON.stringify(payload));
   const signature = crypto

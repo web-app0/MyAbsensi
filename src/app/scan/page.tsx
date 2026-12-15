@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import type { SessionUser } from "@/types";
 import { AppShell } from "@/components/AppShell";
 import { IconQrScan } from "@/components/Icons";
-import { invalidateCachePrefix } from "@/lib/client-cache";
+import { getCachedData, invalidateCachePrefix, setCachedData } from "@/lib/client-cache";
 import { useToast } from "@/components/ToastContext";
 
 interface ScanResultRecord {
@@ -24,8 +24,12 @@ export default function StudentScanPage() {
   const router = useRouter();
   const { showToast } = useToast();
 
-  const [user, setUser] = useState<SessionUser | null>(null);
-  const [authLoading, setAuthLoading] = useState(true);
+  const [user, setUser] = useState<SessionUser | null>(() =>
+    getCachedData<SessionUser>("auth:me", 300_000)
+  );
+  const [authLoading, setAuthLoading] = useState<boolean>(
+    () => !getCachedData<SessionUser>("auth:me", 300_000)
+  );
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -38,6 +42,10 @@ export default function StudentScanPage() {
   const lockRef = useRef(false);
 
   useEffect(() => {
+    if (getCachedData<SessionUser>("auth:me", 300_000)) {
+      setAuthLoading(false);
+      return;
+    }
     (async () => {
       try {
         const res = await fetch("/api/auth/me", { cache: "no-store" });
@@ -46,6 +54,7 @@ export default function StudentScanPage() {
           return;
         }
         const json = await res.json();
+        setCachedData("auth:me", json.user);
         setUser(json.user);
       } catch {
         showToast("Gagal memeriksa akun.", "error");

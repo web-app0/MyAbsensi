@@ -1,4 +1,9 @@
-import { Pool, PoolClient } from "@neondatabase/serverless";
+import { neonConfig, Pool, PoolClient } from "@neondatabase/serverless";
+
+// Route standalone pool.query() calls over Neon's low-latency HTTPS fetch endpoint
+// instead of opening a WebSocket on every serverless cold start.
+neonConfig.poolQueryViaFetch = true;
+neonConfig.fetchConnectionCache = true;
 
 declare global {
   // eslint-disable-next-line no-var

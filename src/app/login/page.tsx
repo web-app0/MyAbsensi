@@ -1,10 +1,12 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { IconQrScan } from "@/components/Icons";
 import { useToast } from "@/components/ToastContext";
-import { invalidateCachePrefix } from "@/lib/client-cache";
+import { invalidateCachePrefix, setCachedData } from "@/lib/client-cache";
+
+const LAST_USER_STORAGE_KEY = "myabsensi_last_username";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -12,21 +14,54 @@ export default function LoginPage() {
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [rememberMe, setRememberMe] = useState(true);
   const [showPass, setShowPass] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [checkingSession, setCheckingSession] = useState(true);
   const [errorMsg, setErrorMsg] = useState("");
+
+  useEffect(() => {
+    try {
+      const savedUsername = window.localStorage.getItem(LAST_USER_STORAGE_KEY);
+      if (savedUsername) {
+        setUsername(savedUsername);
+      }
+    } catch {
+      // Ignore storage access restrictions
+    }
+
+    (async () => {
+      try {
+        const res = await fetch("/api/auth/me", { cache: "no-store" });
+        if (res.ok) {
+          const json = await res.json();
+          if (json?.user) {
+            setCachedData("auth:me", json.user);
+            router.replace("/");
+            return;
+          }
+        }
+      } catch {
+        // Proceed to login form
+      } finally {
+        setCheckingSession(false);
+      }
+    })();
+  }, [router]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg("");
     setLoading(true);
     try {
+      const cleanUser = username.trim();
       const res = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          username: username.trim(),
+          username: cleanUser,
           password,
+          rememberMe,
         }),
       });
       const data = await res.json();
@@ -35,7 +70,19 @@ export default function LoginPage() {
         setLoading(false);
         return;
       }
+
+      try {
+        if (rememberMe) {
+          window.localStorage.setItem(LAST_USER_STORAGE_KEY, cleanUser);
+        } else {
+          window.localStorage.removeItem(LAST_USER_STORAGE_KEY);
+        }
+      } catch {
+        // Ignore storage errors
+      }
+
       invalidateCachePrefix();
+      setCachedData("auth:me", data.user);
       showToast(`Selamat datang, ${data.user.fullname}!`, "success");
       router.replace("/");
     } catch {
@@ -44,11 +91,16 @@ export default function LoginPage() {
     }
   };
 
-  const fillDemo = (u: string, p: string) => {
-    setUsername(u);
-    setPassword(p);
-    setErrorMsg("");
-  };
+  if (checkingSession) {
+    return (
+      <div className="min-h-screen bg-[#F3F6FB] flex items-center justify-center p-6">
+        <div className="flex flex-col items-center gap-3">
+          <div className="w-10 h-10 rounded-full border-4 border-royal-500 border-t-transparent animate-spin" />
+          <p className="text-xs font-bold text-navy-800">Memeriksa sesi perangkat...</p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#F3F6FB] flex flex-col justify-between">
@@ -76,7 +128,7 @@ export default function LoginPage() {
           <div className="mb-6">
             <h2 className="text-xl font-extrabold text-navy-900">Masuk Akun</h2>
             <p className="text-sm text-slate-500 mt-1">
-              Masukkan username dan password untuk Admin, Guru, atau Murid.
+              Masukkan username dan password untuk melanjutkan.
             </p>
           </div>
 
@@ -96,12 +148,12 @@ export default function LoginPage() {
               </label>
               <input
                 id="username"
+                name="username"
                 type="text"
                 autoComplete="username"
                 required
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="Contoh: rizki / guru1 / admin"
                 className="w-full px-4 py-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-navy-900 font-medium text-sm focus:outline-none focus:ring-2 focus:ring-royal-500 focus:bg-white transition-all"
               />
             </div>
@@ -116,12 +168,12 @@ export default function LoginPage() {
               <div className="relative">
                 <input
                   id="password"
+                  name="password"
                   type={showPass ? "text" : "password"}
                   autoComplete="current-password"
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Masukkan password Anda"
                   className="w-full px-4 py-3.5 pr-20 rounded-2xl bg-slate-50 border border-slate-200 text-navy-900 font-medium text-sm focus:outline-none focus:ring-2 focus:ring-royal-500 focus:bg-white transition-all"
                 />
                 <button
@@ -134,6 +186,16 @@ export default function LoginPage() {
               </div>
             </div>
 
+            <label className="flex items-center gap-2.5 text-xs sm:text-sm font-semibold text-navy-800 cursor-pointer select-none pt-0.5">
+              <input
+                type="checkbox"
+                checked={rememberMe}
+                onChange={(e) => setRememberMe(e.target.checked)}
+                className="w-4 h-4 rounded accent-royal-600"
+              />
+              <span>Tetap masuk di perangkat ini</span>
+            </label>
+
             <button
               type="submit"
               disabled={loading}
@@ -142,36 +204,6 @@ export default function LoginPage() {
               {loading ? "Memverifikasi Akun..." : "Masuk Sekarang"}
             </button>
           </form>
-
-          {/* Quick Test Accounts Box for initial evaluation */}
-          <div className="mt-7 pt-5 border-t border-slate-100">
-            <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2.5">
-              Akun Uji Coba Awal (Klik untuk isi):
-            </p>
-            <div className="grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={() => fillDemo("admin", "admin123")}
-                className="px-2.5 py-2 rounded-xl bg-slate-100 hover:bg-navy-800 hover:text-white text-navy-900 text-xs font-bold transition-colors"
-              >
-                Admin
-              </button>
-              <button
-                type="button"
-                onClick={() => fillDemo("guru1", "guru123")}
-                className="px-2.5 py-2 rounded-xl bg-blue-50 hover:bg-royal-600 hover:text-white text-royal-700 text-xs font-bold transition-colors"
-              >
-                Guru
-              </button>
-              <button
-                type="button"
-                onClick={() => fillDemo("rizki", "murid123")}
-                className="px-2.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-600 hover:text-white text-emerald-700 text-xs font-bold transition-colors"
-              >
-                Murid
-              </button>
-            </div>
-          </div>
         </div>
       </div>
     </div>

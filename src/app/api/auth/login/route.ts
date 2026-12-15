@@ -2,7 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { getPool } from "@/lib/db";
 import {
   createSessionToken,
+  REMEMBER_TTL_SECONDS,
   SESSION_COOKIE_NAME,
+  SHORT_TTL_SECONDS,
   verifyPassword,
 } from "@/lib/auth";
 import { ensureDatabaseReady } from "@/lib/bootstrap";
@@ -15,6 +17,7 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const username = String(body?.username ?? "").trim().toLowerCase();
     const password = String(body?.password ?? "");
+    const rememberMe = body?.rememberMe !== false;
 
     if (!username || !password) {
       return NextResponse.json(
@@ -68,7 +71,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const token = await createSessionToken(user.id, user.role);
+    const ttl = rememberMe ? REMEMBER_TTL_SECONDS : SHORT_TTL_SECONDS;
+    const token = await createSessionToken(user.id, user.role, ttl);
     const response = NextResponse.json({
       user: {
         id: user.id,
@@ -93,7 +97,7 @@ export async function POST(req: NextRequest) {
       sameSite: "lax",
       secure: process.env.NODE_ENV === "production",
       path: "/",
-      maxAge: 60 * 60 * 24 * 7,
+      maxAge: ttl,
     });
 
     return response;
