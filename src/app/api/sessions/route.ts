@@ -143,7 +143,7 @@ export async function POST(req: NextRequest) {
         latethreshold: string;
       }>(
         `INSERT INTO sessions (sessioncode, classsubjectid, teacherid, topic, status, lateminutes, startedat, latethreshold)
-         VALUES ($1, $2, $3, $4, 'active', $5, NOW(), NOW() + ($5 * INTERVAL '1 minute'))
+         VALUES ($1, $2, $3, $4, 'active', $5::integer, NOW(), NOW() + make_interval(mins => $5::integer))
          RETURNING id, sessioncode, startedat, latethreshold`,
         [sessioncode, classsubjectid, cs.teacherid, topic, lateminutes]
       );
